@@ -1,0 +1,220 @@
+"""FTP 传输工具单元测试（覆盖配置加密、路径规范化与目录上传/下载）。"""
+
+from __future__ import annotations
+
+import ftplib
+import posixpath
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from app.config_store import ConfigStore, HostProfile
+from app.ftp_client import (
+    FtpConnectionParams,
+    FtpTransferClient,
+    build_remote_file_path,
+    normalize_remote_dir,
+)
+
+
+class FakeFtpSession:
+    """内存模拟 FTP 会话，用于验证目录创建、上传、下载与列表逻辑。"""
+
+    def __init__(self) -> None:
+        self.dirs: set[str] = {"/"}
+        self.files: dict[str, bytes] = {}
+        self.cwd_path: str = "/"
+        self.encoding = "utf-8"
+
+    def connect(self, host: str, port: int) -> None:
+        return None
+
+    def login(self, user: str, passwd: str) -> None:
+        return None
+
+    def set_pasv(self, val: bool) -> None:
+        return None
+
+    def sendcmd(self, cmd: str) -> str:
+        return "200 OK"
+
+    def pwd(self) -> str:
+        return self.cwd_path
+
+    def cwd(self, pathname: str) -> None:
+        if pathname == "/":
+            self.cwd_path = "/"
+            return
+        target = (
+            pathname
+            if pathname.startswith("/")
+            else posixpath.normpath(posixpath.join(self.cwd_path, pathname))
+        )
+        if target not in self.dirs:
+            raise ftplib.error_perm(f"550 Directory not found: {target}")
+        self.cwd_path = target
+
+    def mkd(self, dirname: str) -> str:
+        target = (
+            dirname
+            if dirname.startswith("/")
+            else posixpath.normpath(posixpath.join(self.cwd_path, dirname))
+        )
+        self.dirs.add(target)
+        return target
+
+    def storbinary(self, cmd: str, fp, blocksize: int = 8192, callback=None) -> str:
+        remote_path = cmd.split(" ", 1)[1]
+        chunks = []
+        while True:
+            data = fp.read(blocksize)
+            if not data:
+                break
+            chunks.append(data)
+            if callback:
+                callback(data)
+        self.files[remote_path] = b"".join(chunks)
+        return "226 Transfer complete"
+
+    def retrbinary(self, cmd: str, callback, blocksize: int = 8192) -> str:
+        remote_path = cmd.split(" ", 1)[1]
+        if remote_path not in self.files:
+            raise ftplib.error_perm(f"550 File not found: {remote_path}")
+        data = self.files[remote_path]
+        for idx in range(0, len(data), blocksize):
+            callback(data[idx : idx + blocksize])
+        return "226 Transfer complete"
+
+    def size(self, remote_path: str) -> int:
+        if remote_path not in self.files:
+            raise ftplib.error_perm("550 Not found")
+        return len(self.files[remote_path])
+
+    def mlsd(self, path: str):
+        target = normalize_remote_dir(path)
+        if target not in self.dirs:
+            raise ftplib.error_perm("550 Not found")
+        seen_dirs = set()
+        for d in sorted(self.dirs):
+            if d != target and posixpath.dirname(d) == target:
+                name = posixpath.basename(d)
+                seen_dirs.add(name)
+                yield name, {"type": "dir"}
+        for f, content in sorted(self.files.items()):
+            if posixpath.dirname(f) == target:
+                name = posixpath.basename(f)
+                if name not in seen_dirs:
+                    yield name, {"type": "file", "size": str(len(content))}
+
+    def quit(self) -> str:
+        return "221 Goodbye"
+
+    def close(self) -> None:
+        return None
+
+
+class TestConfigStore(unittest.TestCase):
+    """测试主机配置加密持久化。"""
+
+    def test_encrypt_and_persist_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(base_dir=Path(tmp))
+            cfg = store.load()
+            profile = HostProfile(
+                name="测试主机",
+                host="192.168.1.10",
+                port=2121,
+                username="cfa_user",
+                password="MySecretPassword!123",
+                remote_dir="/uploads/cfa",
+                remember_password=True,
+            )
+            store.upsert_profile(cfg, profile)
+
+            raw_json = store.config_path.read_text(encoding="utf-8")
+            self.assertNotIn("MySecretPassword!123", raw_json)
+
+            reloaded = store.load()
+            self.assertEqual(len(reloaded.profiles), 1)
+            self.assertEqual(reloaded.profiles[0].password, "MySecretPassword!123")
+            self.assertEqual(reloaded.profiles[0].remote_dir, "/uploads/cfa")
+
+    def test_do_not_save_password_when_unchecked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(base_dir=Path(tmp))
+            cfg = store.load()
+            profile = HostProfile(
+                name="临时主机",
+                host="10.0.0.5",
+                username="guest",
+                password="TempPassword",
+                remember_password=False,
+            )
+            store.upsert_profile(cfg, profile)
+            reloaded = store.load()
+            self.assertEqual(reloaded.profiles[0].password, "")
+
+
+class TestFtpClient(unittest.TestCase):
+    """测试 FTP 路径拼接、自动建目录与批量传输逻辑。"""
+
+    def test_path_helpers(self) -> None:
+        self.assertEqual(normalize_remote_dir(r"\cfa\2026\data"), "/cfa/2026/data")
+        self.assertEqual(normalize_remote_dir(""), "/")
+        self.assertEqual(
+            build_remote_file_path("/cfa/upload", "report.csv"),
+            "/cfa/upload/report.csv",
+        )
+
+    def test_upload_file_creates_remote_dir(self) -> None:
+        fake = FakeFtpSession()
+        params = FtpConnectionParams(host="127.0.0.1", username="u", password="p")
+        client = FtpTransferClient(params)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            local_file = Path(tmp) / "sample.txt"
+            local_file.write_bytes(b"hello cfa ftp")
+
+            with patch.object(client, "_connect", return_value=fake):
+                remote_path = client.upload_file(local_file, "/new_dir/sub_dir")
+
+        self.assertEqual(remote_path, "/new_dir/sub_dir/sample.txt")
+        self.assertIn("/new_dir/sub_dir", fake.dirs)
+        self.assertEqual(fake.files["/new_dir/sub_dir/sample.txt"], b"hello cfa ftp")
+
+    def test_upload_and_download_directory_preserve_structure(self) -> None:
+        fake = FakeFtpSession()
+        params = FtpConnectionParams(host="127.0.0.1", username="u", password="p")
+        client = FtpTransferClient(params)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src_dir = Path(tmp) / "batch_a"
+            (src_dir / "nested").mkdir(parents=True)
+            (src_dir / "root.txt").write_bytes(b"root-data")
+            (src_dir / "nested" / "inner.bin").write_bytes(b"\x01\x02\x03")
+
+            with patch.object(client, "_connect", return_value=fake):
+                uploaded = client.upload_directory(
+                    local_dir=src_dir,
+                    remote_dir="/target_root",
+                    include_root_folder=True,
+                )
+            self.assertEqual(uploaded, 2)
+            self.assertEqual(fake.files["/target_root/batch_a/root.txt"], b"root-data")
+            self.assertEqual(fake.files["/target_root/batch_a/nested/inner.bin"], b"\x01\x02\x03")
+
+            with patch.object(client, "_connect", return_value=fake):
+                entries = client.list_remote_dir("/target_root/batch_a")
+            self.assertEqual([e.name for e in entries], ["nested", "root.txt"])
+
+            dest_dir = Path(tmp) / "downloaded"
+            with patch.object(client, "_connect", return_value=fake):
+                downloaded = client.download_directory("/target_root/batch_a", dest_dir)
+            self.assertEqual(downloaded, 2)
+            self.assertEqual((dest_dir / "root.txt").read_bytes(), b"root-data")
+            self.assertEqual((dest_dir / "nested" / "inner.bin").read_bytes(), b"\x01\x02\x03")
+
+
+if __name__ == "__main__":
+    unittest.main()

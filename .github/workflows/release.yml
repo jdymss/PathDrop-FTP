@@ -1,0 +1,59 @@
+name: 编译并发布 Windows 可执行程序
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "发布版本标签（如 v1.0.0）"
+        required: false
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: 编译 PathDrop-FTP.exe 并发布 Release
+    runs-on: windows-latest
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装依赖与 PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: 运行单元测试
+        run: |
+          python -m unittest discover -s tests -v
+
+      - name: 打包 Windows 单文件可执行程序
+        run: |
+          pyinstaller --noconfirm --onefile --windowed --name "PathDrop-FTP" main.py
+
+      - name: 发布到 GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name }}
+          name: "定径快传 (PathDrop FTP) ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name }}"
+          body: |
+            ## 定径快传（PathDrop FTP）自动化构建发布
+
+            ### 本次构建包含功能
+            - 支持指定远程上传目录，目录不存在时自动逐级创建
+            - 支持单文件与整个文件夹递归批量上传/下载（保留目录结构）
+            - 支持可视化浏览远程 FTP 目录树与在线新建远程目录
+            - 本地主机配置密码采用 PBKDF2 + Fernet 加密存储
+          files: |
+            dist/PathDrop-FTP.exe
+          generate_release_notes: true

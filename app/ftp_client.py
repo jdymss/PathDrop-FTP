@@ -1,0 +1,530 @@
+"""FTP / FTPS 传输与远程目录管理模块。
+
+核心能力：
+1. 支持普通 FTP 与显式 TLS (FTPS)，支持被动模式与主动模式；
+2. 支持指定远程上传目录，上传前自动递归创建不存在的目录；
+3. 支持单文件上传/下载，以及整个本地/远程文件夹的递归批量传输；
+4. 支持远程目录列表查询（优先 MLSD，兼容不支持 MLSD 的旧服务端）；
+5. 支持传输进度回调、日志回调与中途安全取消。
+"""
+
+from __future__ import annotations
+
+import ftplib
+import posixpath
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, List, Optional
+
+
+LogCallback = Callable[[str], None]
+ProgressCallback = Callable[[int, int, str], None]
+
+
+class TransferCancelledError(Exception):
+    """用户主动取消传输时抛出的异常。"""
+
+
+class FtpOperationError(Exception):
+    """FTP 操作异常，保留原始英文错误并附带中文说明。"""
+
+
+@dataclass
+class RemoteEntry:
+    """远程目录条目信息。"""
+
+    name: str
+    full_path: str
+    is_dir: bool
+    size: int = 0
+
+
+@dataclass
+class FtpConnectionParams:
+    """FTP 连接参数。"""
+
+    host: str
+    port: int = 21
+    username: str = ""
+    password: str = ""
+    use_ftps: bool = False
+    passive_mode: bool = True
+    timeout: int = 20
+
+
+def normalize_remote_dir(remote_dir: str) -> str:
+    """将用户输入的远程目录规范化为 POSIX 风格路径。"""
+    cleaned = (remote_dir or "").strip().replace("\\", "/")
+    if not cleaned:
+        return "/"
+    normalized = posixpath.normpath(cleaned)
+    if normalized == ".":
+        return "/"
+    if not normalized.startswith("/"):
+        normalized = "/" + normalized
+    return normalized
+
+
+def build_remote_file_path(remote_dir: str, filename: str) -> str:
+    """将远程目标目录与文件名安全拼接为完整远程路径。"""
+    base_dir = normalize_remote_dir(remote_dir)
+    clean_name = (filename or "").strip().replace("\\", "/").lstrip("/")
+    if not clean_name:
+        raise ValueError("远程文件名不能为空。")
+    return posixpath.join(base_dir, clean_name)
+
+
+def _format_ftp_error(action: str, exc: Exception) -> str:
+    """保留原始英文报错并补充简体中文说明。"""
+    raw = str(exc).strip() or exc.__class__.__name__
+    lowered = raw.lower()
+    if "530" in raw or "login" in lowered or "authentication" in lowered:
+        hint = "账号或密码错误，或该账号无权登录 FTP 服务。"
+    elif "550" in raw:
+        hint = "目标路径不存在，或当前账号没有访问/写入该目录的权限。"
+    elif "timed out" in lowered or "timeout" in lowered:
+        hint = "连接超时，请检查主机地址、端口、防火墙或被动模式设置。"
+    elif "refused" in lowered:
+        hint = "连接被拒绝，请确认 FTP 服务已启动且端口号正确。"
+    else:
+        hint = "请检查网络连接、FTP 服务状态及目标路径权限。"
+    return f"{action}失败：{hint}（原始错误: {raw}）"
+
+
+class FtpTransferClient:
+    """面向桌面端的 FTP/FTPS 传输客户端。"""
+
+    CHUNK_SIZE = 64 * 1024
+
+    def __init__(self, params: FtpConnectionParams) -> None:
+        self.params = params
+
+    def _connect(self) -> ftplib.FTP:
+        """建立并完成登录的 FTP/FTPS 会话。"""
+        host = self.params.host.strip()
+        if not host:
+            raise FtpOperationError("主机地址不能为空。")
+
+        ftp: ftplib.FTP = (
+            ftplib.FTP_TLS(timeout=self.params.timeout)
+            if self.params.use_ftps
+            else ftplib.FTP(timeout=self.params.timeout)
+        )
+        ftp.encoding = "utf-8"
+
+        try:
+            ftp.connect(host=host, port=int(self.params.port))
+            user = self.params.username.strip() or "anonymous"
+            ftp.login(user=user, passwd=self.params.password)
+            if isinstance(ftp, ftplib.FTP_TLS):
+                ftp.prot_p()
+            ftp.set_pasv(self.params.passive_mode)
+            try:
+                ftp.sendcmd("OPTS UTF8 ON")
+            except ftplib.all_errors:
+                pass
+            return ftp
+        except Exception as exc:
+            try:
+                ftp.close()
+            except Exception:
+                pass
+            raise FtpOperationError(_format_ftp_error("连接或登录 FTP", exc)) from exc
+
+    def test_connection(self) -> str:
+        """测试连接并返回当前远程工作目录。"""
+        ftp = self._connect()
+        try:
+            return ftp.pwd()
+        except Exception as exc:
+            raise FtpOperationError(_format_ftp_error("获取远程目录", exc)) from exc
+        finally:
+            self._safe_quit(ftp)
+
+    def ensure_remote_dir(self, ftp: ftplib.FTP, remote_dir: str) -> str:
+        """确保远程目录存在；不存在时逐级递归创建。"""
+        target = normalize_remote_dir(remote_dir)
+        if target == "/":
+            return "/"
+
+        original_pwd = ftp.pwd()
+        try:
+            ftp.cwd("/")
+            for part in [p for p in target.split("/") if p]:
+                try:
+                    ftp.cwd(part)
+                except ftplib.error_perm:
+                    try:
+                        ftp.mkd(part)
+                        ftp.cwd(part)
+                    except ftplib.error_perm as exc:
+                        # 并发或部分服务端返回已存在时再次尝试 cwd
+                        try:
+                            ftp.cwd(part)
+                        except ftplib.error_perm:
+                            raise FtpOperationError(
+                                _format_ftp_error(f"创建远程目录 '{target}'", exc)
+                            ) from exc
+            return target
+        finally:
+            try:
+                ftp.cwd(original_pwd)
+            except ftplib.all_errors:
+                pass
+
+    def create_remote_dir(self, remote_dir: str) -> str:
+        """对外暴露的独立创建远程目录方法。"""
+        ftp = self._connect()
+        try:
+            return self.ensure_remote_dir(ftp, remote_dir)
+        finally:
+            self._safe_quit(ftp)
+
+    def list_remote_dir(self, remote_dir: str = "/") -> List[RemoteEntry]:
+        """列出指定远程目录下的子目录与文件。"""
+        target = normalize_remote_dir(remote_dir)
+        ftp = self._connect()
+        try:
+            return self._list_dir_with_session(ftp, target)
+        except FtpOperationError:
+            raise
+        except Exception as exc:
+            raise FtpOperationError(_format_ftp_error(f"读取远程目录 '{target}'", exc)) from exc
+        finally:
+            self._safe_quit(ftp)
+
+    def _list_dir_with_session(self, ftp: ftplib.FTP, target: str) -> List[RemoteEntry]:
+        """使用已有会话列出目录内容，支持 MLSD 与 NLST 回退。"""
+        entries: List[RemoteEntry] = []
+        try:
+            for name, facts in ftp.mlsd(target):
+                if name in (".", ".."):
+                    continue
+                entry_type = str(facts.get("type", "")).lower()
+                if entry_type in ("cdir", "pdir"):
+                    continue
+                is_dir = entry_type == "dir"
+                size = int(facts.get("size", 0) or 0) if not is_dir else 0
+                entries.append(
+                    RemoteEntry(
+                        name=name,
+                        full_path=posixpath.join(target, name),
+                        is_dir=is_dir,
+                        size=size,
+                    )
+                )
+        except (ftplib.error_perm, AttributeError):
+            # 老旧服务端不支持 MLSD 时回退到 NLST + CWD 探测
+            ftp.cwd(target)
+            names = ftp.nlst()
+            for raw_name in names:
+                name = posixpath.basename(raw_name.rstrip("/"))
+                if not name or name in (".", ".."):
+                    continue
+                full_path = posixpath.join(target, name)
+                is_dir = self._probe_is_dir(ftp, full_path)
+                entries.append(RemoteEntry(name=name, full_path=full_path, is_dir=is_dir))
+            ftp.cwd(target)
+
+        entries.sort(key=lambda item: (not item.is_dir, item.name.lower()))
+        return entries
+
+    @staticmethod
+    def _probe_is_dir(ftp: ftplib.FTP, path: str) -> bool:
+        """通过尝试切换目录判断路径是否为文件夹。"""
+        current = ftp.pwd()
+        try:
+            ftp.cwd(path)
+            ftp.cwd(current)
+            return True
+        except ftplib.error_perm:
+            return False
+
+    def upload_file(
+        self,
+        local_file: str | Path,
+        remote_dir: str,
+        remote_filename: Optional[str] = None,
+        progress_cb: Optional[ProgressCallback] = None,
+        log_cb: Optional[LogCallback] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> str:
+        """上传单个本地文件到指定的远程目录。"""
+        src = Path(local_file)
+        if not src.is_file():
+            raise FtpOperationError(f"本地文件不存在或不是有效文件：{src}")
+
+        target_name = (remote_filename or "").strip() or src.name
+        remote_path = build_remote_file_path(remote_dir, target_name)
+        remote_parent = posixpath.dirname(remote_path)
+
+        ftp = self._connect()
+        try:
+            self.ensure_remote_dir(ftp, remote_parent)
+            self._upload_single_with_session(
+                ftp=ftp,
+                src=src,
+                remote_path=remote_path,
+                transferred_before=0,
+                total_bytes=src.stat().st_size,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+            )
+            if log_cb:
+                log_cb(f"上传成功：{src} -> {remote_path}")
+            return remote_path
+        except TransferCancelledError:
+            raise
+        except FtpOperationError:
+            raise
+        except Exception as exc:
+            raise FtpOperationError(_format_ftp_error(f"上传文件 '{src.name}'", exc)) from exc
+        finally:
+            self._safe_quit(ftp)
+
+    def upload_directory(
+        self,
+        local_dir: str | Path,
+        remote_dir: str,
+        include_root_folder: bool = True,
+        progress_cb: Optional[ProgressCallback] = None,
+        log_cb: Optional[LogCallback] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> int:
+        """递归上传整个本地目录到指定远程目录，保留子目录结构。"""
+        root = Path(local_dir)
+        if not root.is_dir():
+            raise FtpOperationError(f"本地目录不存在：{root}")
+
+        base_remote = normalize_remote_dir(remote_dir)
+        if include_root_folder:
+            base_remote = posixpath.join(base_remote, root.name)
+
+        files = sorted([p for p in root.rglob("*") if p.is_file()])
+        dirs = sorted([p for p in root.rglob("*") if p.is_dir()])
+        total_bytes = sum(f.stat().st_size for f in files)
+
+        ftp = self._connect()
+        uploaded_count = 0
+        transferred_bytes = 0
+        try:
+            self.ensure_remote_dir(ftp, base_remote)
+            if log_cb:
+                log_cb(f"已确认远程目标目录：{base_remote}")
+
+            # 先创建所有空目录/子目录结构
+            for d in dirs:
+                self._check_cancelled(cancel_event)
+                rel = d.relative_to(root).as_posix()
+                self.ensure_remote_dir(ftp, posixpath.join(base_remote, rel))
+
+            for file_path in files:
+                self._check_cancelled(cancel_event)
+                rel = file_path.relative_to(root).as_posix()
+                remote_file_path = posixpath.join(base_remote, rel)
+                self.ensure_remote_dir(ftp, posixpath.dirname(remote_file_path))
+                file_size = file_path.stat().st_size
+                self._upload_single_with_session(
+                    ftp=ftp,
+                    src=file_path,
+                    remote_path=remote_file_path,
+                    transferred_before=transferred_bytes,
+                    total_bytes=total_bytes,
+                    progress_cb=progress_cb,
+                    cancel_event=cancel_event,
+                )
+                transferred_bytes += file_size
+                uploaded_count += 1
+                if log_cb:
+                    log_cb(f"[{uploaded_count}/{len(files)}] 已上传：{rel} -> {remote_file_path}")
+
+            return uploaded_count
+        except TransferCancelledError:
+            raise
+        except FtpOperationError:
+            raise
+        except Exception as exc:
+            raise FtpOperationError(_format_ftp_error(f"批量上传目录 '{root.name}'", exc)) from exc
+        finally:
+            self._safe_quit(ftp)
+
+    def download_file(
+        self,
+        remote_file_path: str,
+        local_target: str | Path,
+        progress_cb: Optional[ProgressCallback] = None,
+        log_cb: Optional[LogCallback] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Path:
+        """下载单个远程文件到本地。"""
+        remote_path = normalize_remote_dir(remote_file_path)
+        target = Path(local_target)
+        if target.is_dir() or str(local_target).endswith(("/", "\\")):
+            target = target / posixpath.basename(remote_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+
+        ftp = self._connect()
+        try:
+            total_size = self._try_get_remote_size(ftp, remote_path)
+            self._download_single_with_session(
+                ftp=ftp,
+                remote_path=remote_path,
+                dest=target,
+                transferred_before=0,
+                total_bytes=total_size,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+            )
+            if log_cb:
+                log_cb(f"下载成功：{remote_path} -> {target}")
+            return target
+        except TransferCancelledError:
+            raise
+        except FtpOperationError:
+            raise
+        except Exception as exc:
+            raise FtpOperationError(_format_ftp_error(f"下载文件 '{remote_path}'", exc)) from exc
+        finally:
+            self._safe_quit(ftp)
+
+    def download_directory(
+        self,
+        remote_dir: str,
+        local_dir: str | Path,
+        progress_cb: Optional[ProgressCallback] = None,
+        log_cb: Optional[LogCallback] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> int:
+        """递归下载整个远程目录到本地文件夹。"""
+        source_dir = normalize_remote_dir(remote_dir)
+        dest_root = Path(local_dir)
+        dest_root.mkdir(parents=True, exist_ok=True)
+
+        ftp = self._connect()
+        try:
+            remote_files = self._collect_remote_files(ftp, source_dir, cancel_event)
+            total_bytes = sum(item.size for item in remote_files)
+            transferred_bytes = 0
+            downloaded_count = 0
+
+            for entry in remote_files:
+                self._check_cancelled(cancel_event)
+                rel = posixpath.relpath(entry.full_path, source_dir)
+                local_file = dest_root / rel
+                local_file.parent.mkdir(parents=True, exist_ok=True)
+                self._download_single_with_session(
+                    ftp=ftp,
+                    remote_path=entry.full_path,
+                    dest=local_file,
+                    transferred_before=transferred_bytes,
+                    total_bytes=total_bytes,
+                    progress_cb=progress_cb,
+                    cancel_event=cancel_event,
+                )
+                transferred_bytes += entry.size
+                downloaded_count += 1
+                if log_cb:
+                    log_cb(
+                        f"[{downloaded_count}/{len(remote_files)}] 已下载：{entry.full_path} -> {local_file}"
+                    )
+            return downloaded_count
+        except TransferCancelledError:
+            raise
+        except FtpOperationError:
+            raise
+        except Exception as exc:
+            raise FtpOperationError(_format_ftp_error(f"下载目录 '{source_dir}'", exc)) from exc
+        finally:
+            self._safe_quit(ftp)
+
+    def _collect_remote_files(
+        self,
+        ftp: ftplib.FTP,
+        current_dir: str,
+        cancel_event: Optional[threading.Event],
+    ) -> List[RemoteEntry]:
+        """递归收集远程目录下的所有文件。"""
+        self._check_cancelled(cancel_event)
+        collected: List[RemoteEntry] = []
+        for entry in self._list_dir_with_session(ftp, current_dir):
+            self._check_cancelled(cancel_event)
+            if entry.is_dir:
+                collected.extend(self._collect_remote_files(ftp, entry.full_path, cancel_event))
+            else:
+                if entry.size <= 0:
+                    entry.size = self._try_get_remote_size(ftp, entry.full_path)
+                collected.append(entry)
+        return collected
+
+    @staticmethod
+    def _try_get_remote_size(ftp: ftplib.FTP, remote_path: str) -> int:
+        """尝试获取远程文件大小，失败时返回 0。"""
+        try:
+            size = ftp.size(remote_path)
+            return int(size or 0)
+        except ftplib.all_errors:
+            return 0
+
+    def _upload_single_with_session(
+        self,
+        ftp: ftplib.FTP,
+        src: Path,
+        remote_path: str,
+        transferred_before: int,
+        total_bytes: int,
+        progress_cb: Optional[ProgressCallback],
+        cancel_event: Optional[threading.Event],
+    ) -> None:
+        """执行单文件 STOR 上传并推送进度。"""
+        sent = 0
+
+        def on_chunk(chunk: bytes) -> None:
+            nonlocal sent
+            self._check_cancelled(cancel_event)
+            sent += len(chunk)
+            if progress_cb:
+                progress_cb(transferred_before + sent, total_bytes, src.name)
+
+        with src.open("rb") as fp:
+            ftp.storbinary(f"STOR {remote_path}", fp, blocksize=self.CHUNK_SIZE, callback=on_chunk)
+
+    def _download_single_with_session(
+        self,
+        ftp: ftplib.FTP,
+        remote_path: str,
+        dest: Path,
+        transferred_before: int,
+        total_bytes: int,
+        progress_cb: Optional[ProgressCallback],
+        cancel_event: Optional[threading.Event],
+    ) -> None:
+        """执行单文件 RETR 下载并推送进度。"""
+        received = 0
+        filename = posixpath.basename(remote_path)
+        with dest.open("wb") as fp:
+
+            def on_chunk(chunk: bytes) -> None:
+                nonlocal received
+                self._check_cancelled(cancel_event)
+                fp.write(chunk)
+                received += len(chunk)
+                if progress_cb:
+                    progress_cb(transferred_before + received, total_bytes, filename)
+
+            ftp.retrbinary(f"RETR {remote_path}", on_chunk, blocksize=self.CHUNK_SIZE)
+
+    @staticmethod
+    def _check_cancelled(cancel_event: Optional[threading.Event]) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise TransferCancelledError("传输已取消。")
+
+    @staticmethod
+    def _safe_quit(ftp: ftplib.FTP) -> None:
+        try:
+            ftp.quit()
+        except Exception:
+            try:
+                ftp.close()
+            except Exception:
+                pass
