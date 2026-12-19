@@ -215,6 +215,29 @@ class TestFtpClient(unittest.TestCase):
             self.assertEqual((dest_dir / "root.txt").read_bytes(), b"root-data")
             self.assertEqual((dest_dir / "nested" / "inner.bin").read_bytes(), b"\x01\x02\x03")
 
+    def test_list_remote_dir_fallback_to_gb18030_on_utf8_decode_error(self) -> None:
+        class EncodingSensitiveSession(FakeFtpSession):
+            def __init__(self, enc: str) -> None:
+                super().__init__()
+                self.encoding = enc
+                self.dirs.add("/中文目录")
+
+            def mlsd(self, path: str):
+                if self.encoding == "utf-8":
+                    raise UnicodeDecodeError("utf-8", b"\xbe", 0, 1, "invalid start byte")
+                yield from super().mlsd(path)
+
+        params = FtpConnectionParams(host="127.0.0.1", username="u", password="p")
+        client = FtpTransferClient(params)
+
+        def fake_connect(encoding: str | None = None):
+            return EncodingSensitiveSession(encoding or "utf-8")
+
+        with patch.object(client, "_connect", side_effect=fake_connect):
+            entries = client.list_remote_dir("/")
+
+        self.assertEqual([e.name for e in entries], ["中文目录"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,7 +15,9 @@ import posixpath
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, TypeVar
+
+T = TypeVar("T")
 
 
 LogCallback = Callable[[str], None]
@@ -87,6 +89,8 @@ def _format_ftp_error(action: str, exc: Exception) -> str:
         hint = "连接超时，请检查主机地址、端口、防火墙或被动模式设置。"
     elif "refused" in lowered:
         hint = "连接被拒绝，请确认 FTP 服务已启动且端口号正确。"
+    elif "codec can't decode" in lowered or "unicode" in lowered:
+        hint = "远程文件名字符编码与 UTF-8 不兼容，请检查服务端编码设置（如 GBK/GB18030）。"
     else:
         hint = "请检查网络连接、FTP 服务状态及目标路径权限。"
     return f"{action}失败：{hint}（原始错误: {raw}）"
@@ -96,12 +100,13 @@ class FtpTransferClient:
     """面向桌面端的 FTP/FTPS 传输客户端。"""
 
     CHUNK_SIZE = 64 * 1024
+    FALLBACK_ENCODINGS = ("gb18030", "big5", "latin-1")
 
     def __init__(self, params: FtpConnectionParams) -> None:
         self.params = params
 
-    def _connect(self) -> ftplib.FTP:
-        """建立并完成登录的 FTP/FTPS 会话。"""
+    def _connect(self, encoding: Optional[str] = None) -> ftplib.FTP:
+        """建立并完成登录的 FTP/FTPS 会话，支持编码探测与指定编码回退。"""
         host = self.params.host.strip()
         if not host:
             raise FtpOperationError("主机地址不能为空。")
@@ -111,7 +116,7 @@ class FtpTransferClient:
             if self.params.use_ftps
             else ftplib.FTP(timeout=self.params.timeout)
         )
-        ftp.encoding = "utf-8"
+        ftp.encoding = encoding or "utf-8"
 
         try:
             ftp.connect(host=host, port=int(self.params.port))
@@ -120,10 +125,12 @@ class FtpTransferClient:
             if isinstance(ftp, ftplib.FTP_TLS):
                 ftp.prot_p()
             ftp.set_pasv(self.params.passive_mode)
-            try:
-                ftp.sendcmd("OPTS UTF8 ON")
-            except ftplib.all_errors:
-                pass
+            if encoding is None:
+                try:
+                    ftp.sendcmd("OPTS UTF8 ON")
+                except ftplib.all_errors:
+                    # 服务端不支持 UTF-8 时优先切换为中文常用编码 gb18030
+                    ftp.encoding = "gb18030"
             return ftp
         except Exception as exc:
             try:
@@ -132,15 +139,41 @@ class FtpTransferClient:
                 pass
             raise FtpOperationError(_format_ftp_error("连接或登录 FTP", exc)) from exc
 
+    def _run_with_encoding_fallback(
+        self,
+        action: str,
+        operation: Callable[[ftplib.FTP], T],
+    ) -> T:
+        """执行 FTP 会话操作，遇到编码解码异常时自动降级为 GB18030/Big5/Latin-1 重试。"""
+        tried: List[str] = []
+        last_exc: Optional[Exception] = None
+
+        candidates: List[Optional[str]] = [None, *self.FALLBACK_ENCODINGS]
+        for enc in candidates:
+            if enc is not None and enc in tried:
+                continue
+            ftp = self._connect(encoding=enc)
+            actual_enc = getattr(ftp, "encoding", "utf-8")
+            if actual_enc not in tried:
+                tried.append(actual_enc)
+            try:
+                return operation(ftp)
+            except (UnicodeDecodeError, UnicodeEncodeError) as exc:
+                last_exc = exc
+            finally:
+                self._safe_quit(ftp)
+
+        assert last_exc is not None
+        raise FtpOperationError(_format_ftp_error(action, last_exc)) from last_exc
+
     def test_connection(self) -> str:
         """测试连接并返回当前远程工作目录。"""
-        ftp = self._connect()
         try:
-            return ftp.pwd()
+            return self._run_with_encoding_fallback("获取远程目录", lambda ftp: ftp.pwd())
+        except FtpOperationError:
+            raise
         except Exception as exc:
             raise FtpOperationError(_format_ftp_error("获取远程目录", exc)) from exc
-        finally:
-            self._safe_quit(ftp)
 
     def ensure_remote_dir(self, ftp: ftplib.FTP, remote_dir: str) -> str:
         """确保远程目录存在；不存在时逐级递归创建。"""
@@ -175,24 +208,23 @@ class FtpTransferClient:
 
     def create_remote_dir(self, remote_dir: str) -> str:
         """对外暴露的独立创建远程目录方法。"""
-        ftp = self._connect()
-        try:
-            return self.ensure_remote_dir(ftp, remote_dir)
-        finally:
-            self._safe_quit(ftp)
+        return self._run_with_encoding_fallback(
+            f"创建远程目录 '{remote_dir}'",
+            lambda ftp: self.ensure_remote_dir(ftp, remote_dir),
+        )
 
     def list_remote_dir(self, remote_dir: str = "/") -> List[RemoteEntry]:
-        """列出指定远程目录下的子目录与文件。"""
+        """列出指定远程目录下的子目录与文件（自动兼容 UTF-8 与 GBK/GB18030）。"""
         target = normalize_remote_dir(remote_dir)
-        ftp = self._connect()
         try:
-            return self._list_dir_with_session(ftp, target)
+            return self._run_with_encoding_fallback(
+                f"读取远程目录 '{target}'",
+                lambda ftp: self._list_dir_with_session(ftp, target),
+            )
         except FtpOperationError:
             raise
         except Exception as exc:
             raise FtpOperationError(_format_ftp_error(f"读取远程目录 '{target}'", exc)) from exc
-        finally:
-            self._safe_quit(ftp)
 
     def _list_dir_with_session(self, ftp: ftplib.FTP, target: str) -> List[RemoteEntry]:
         """使用已有会话列出目录内容，支持 MLSD 与 NLST 回退。"""
@@ -259,8 +291,7 @@ class FtpTransferClient:
         remote_path = build_remote_file_path(remote_dir, target_name)
         remote_parent = posixpath.dirname(remote_path)
 
-        ftp = self._connect()
-        try:
+        def _run(ftp: ftplib.FTP) -> str:
             self.ensure_remote_dir(ftp, remote_parent)
             self._upload_single_with_session(
                 ftp=ftp,
@@ -274,14 +305,13 @@ class FtpTransferClient:
             if log_cb:
                 log_cb(f"上传成功：{src} -> {remote_path}")
             return remote_path
-        except TransferCancelledError:
-            raise
-        except FtpOperationError:
+
+        try:
+            return self._run_with_encoding_fallback(f"上传文件 '{src.name}'", _run)
+        except (TransferCancelledError, FtpOperationError):
             raise
         except Exception as exc:
             raise FtpOperationError(_format_ftp_error(f"上传文件 '{src.name}'", exc)) from exc
-        finally:
-            self._safe_quit(ftp)
 
     def upload_directory(
         self,
@@ -305,10 +335,9 @@ class FtpTransferClient:
         dirs = sorted([p for p in root.rglob("*") if p.is_dir()])
         total_bytes = sum(f.stat().st_size for f in files)
 
-        ftp = self._connect()
-        uploaded_count = 0
-        transferred_bytes = 0
-        try:
+        def _run(ftp: ftplib.FTP) -> int:
+            uploaded_count = 0
+            transferred_bytes = 0
             self.ensure_remote_dir(ftp, base_remote)
             if log_cb:
                 log_cb(f"已确认远程目标目录：{base_remote}")
@@ -340,14 +369,13 @@ class FtpTransferClient:
                     log_cb(f"[{uploaded_count}/{len(files)}] 已上传：{rel} -> {remote_file_path}")
 
             return uploaded_count
-        except TransferCancelledError:
-            raise
-        except FtpOperationError:
+
+        try:
+            return self._run_with_encoding_fallback(f"批量上传目录 '{root.name}'", _run)
+        except (TransferCancelledError, FtpOperationError):
             raise
         except Exception as exc:
             raise FtpOperationError(_format_ftp_error(f"批量上传目录 '{root.name}'", exc)) from exc
-        finally:
-            self._safe_quit(ftp)
 
     def download_file(
         self,
@@ -364,8 +392,7 @@ class FtpTransferClient:
             target = target / posixpath.basename(remote_path)
         target.parent.mkdir(parents=True, exist_ok=True)
 
-        ftp = self._connect()
-        try:
+        def _run(ftp: ftplib.FTP) -> Path:
             total_size = self._try_get_remote_size(ftp, remote_path)
             self._download_single_with_session(
                 ftp=ftp,
@@ -379,14 +406,13 @@ class FtpTransferClient:
             if log_cb:
                 log_cb(f"下载成功：{remote_path} -> {target}")
             return target
-        except TransferCancelledError:
-            raise
-        except FtpOperationError:
+
+        try:
+            return self._run_with_encoding_fallback(f"下载文件 '{remote_path}'", _run)
+        except (TransferCancelledError, FtpOperationError):
             raise
         except Exception as exc:
             raise FtpOperationError(_format_ftp_error(f"下载文件 '{remote_path}'", exc)) from exc
-        finally:
-            self._safe_quit(ftp)
 
     def download_directory(
         self,
