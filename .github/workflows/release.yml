@@ -2,14 +2,16 @@ name: 编译并发布 Windows 可执行程序
 
 on:
   push:
+    branches:
+      - "main"
     tags:
       - "v*"
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "发布版本标签（如 v1.0.0）"
+        description: "发布版本标签（如 v1.0.0 或 latest）"
         required: false
-        default: "v1.0.0"
+        default: "latest"
 
 permissions:
   contents: write
@@ -41,15 +43,34 @@ jobs:
         run: |
           pyinstaller --noconfirm --onefile --windowed --name "PathDrop-FTP" main.py
 
-      - name: 发布到 GitHub Releases
+      - name: 上传构建产物 (Actions Artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: PathDrop-FTP-Windows
+          path: dist/PathDrop-FTP.exe
+
+      - name: 确定发布标签名称
+        id: release_meta
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+          } elseif ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.tag_name }}") {
+            $tag = "${{ inputs.tag_name }}"
+          } else {
+            $tag = "latest"
+          }
+          echo "tag_name=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: 自动同步发布到 GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name }}
-          name: "定径快传 (PathDrop FTP) ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name }}"
+          tag_name: ${{ steps.release_meta.outputs.tag_name }}
+          name: "定径快传 (PathDrop FTP) ${{ steps.release_meta.outputs.tag_name }}"
           body: |
             ## 定径快传（PathDrop FTP）自动化构建发布
 
-            ### 本次构建包含功能
+            ### 核心特性
             - 支持指定远程上传目录，目录不存在时自动逐级创建
             - 支持单文件与整个文件夹递归批量上传/下载（保留目录结构）
             - 支持可视化浏览远程 FTP 目录树与在线新建远程目录
