@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import threading
 import tkinter as tk
 from datetime import datetime
@@ -21,6 +22,30 @@ from app.ftp_client import (
 from app.ui.remote_browser import RemoteBrowserDialog
 
 
+def get_asset_path(relative_path: str) -> Path:
+    """获取资源文件路径，兼容源码运行与 PyInstaller 打包环境。"""
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2]))
+    return base / relative_path
+
+
+def apply_window_icon(window: tk.Misc) -> None:
+    """为 Tkinter 窗口应用高分辨率自定义图标。"""
+    ico_path = get_asset_path("assets/icon.ico")
+    png_path = get_asset_path("assets/icon.png")
+    if ico_path.exists():
+        try:
+            window.iconbitmap(str(ico_path))
+        except tk.TclError:
+            pass
+    if png_path.exists():
+        try:
+            icon_img = tk.PhotoImage(file=str(png_path))
+            window.iconphoto(True, icon_img)
+            window._icon_image = icon_img  # 防止图片对象被垃圾回收
+        except tk.TclError:
+            pass
+
+
 class MainWindow(tk.Tk):
     """支持指定上传目录与批量目录传输的 FTP 桌面主界面。"""
 
@@ -29,6 +54,7 @@ class MainWindow(tk.Tk):
         self.title("定径快传 (PathDrop FTP) - 文件与目录传输工具")
         self.geometry("820x640")
         self.minsize(760, 580)
+        apply_window_icon(self)
 
         self.store = store or ConfigStore()
         self.config_data: AppConfig = self.store.load()
