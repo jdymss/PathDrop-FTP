@@ -51,7 +51,7 @@ class MainWindow(tk.Tk):
 
     def __init__(self, store: Optional[ConfigStore] = None) -> None:
         super().__init__()
-        self.title("定径快传 (PathDrop FTP) - 文件与目录传输工具")
+        self.title("PathDrop FTP")
         self.geometry("820x640")
         self.minsize(760, 580)
         apply_window_icon(self)

@@ -66,9 +66,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.release_meta.outputs.tag_name }}
-          name: "定径快传 (PathDrop FTP) ${{ steps.release_meta.outputs.tag_name }}"
+          name: "PathDrop FTP ${{ steps.release_meta.outputs.tag_name }}"
           body: |
-            ## 定径快传（PathDrop FTP）自动化构建发布
+            ## PathDrop FTP 自动化构建发布
 
             ### 核心特性
             - 支持指定远程上传目录，目录不存在时自动逐级创建
