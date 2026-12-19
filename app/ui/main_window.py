@@ -30,14 +30,22 @@ def get_asset_path(relative_path: str) -> Path:
 
 
 def apply_window_icon(window: tk.Misc) -> None:
-    """为 Tkinter 窗口应用高分辨率自定义图标。"""
+    """为 Tkinter 窗口应用高分辨率自定义图标，兼容源码运行与打包后重命名。"""
     ico_path = get_asset_path("assets/icon.ico")
     png_path = get_asset_path("assets/icon.png")
-    if ico_path.exists():
-        try:
-            window.iconbitmap(str(ico_path))
-        except tk.TclError:
-            pass
+
+    if sys.platform.startswith("win"):
+        # Windows 下使用 default= 一次应用到主窗口与所有子窗口，避免被 iconphoto 覆盖
+        target_ico = str(ico_path) if ico_path.exists() else (
+            sys.executable if getattr(sys, "frozen", False) else ""
+        )
+        if target_ico:
+            try:
+                window.iconbitmap(default=target_ico)
+                return
+            except tk.TclError:
+                pass
+
     if png_path.exists():
         try:
             icon_img = tk.PhotoImage(file=str(png_path))
