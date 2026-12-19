@@ -1,6 +1,13 @@
 # PathDrop FTP
 
+![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
+![Python: 3.12+](https://img.shields.io/badge/Python-3.12%2B-green.svg)
+
 一款基于 Python Tkinter 开发的桌面端 FTP/FTPS 文件与目录传输工具，支持指定远程上传目录、不存在目录自动递归创建、整目录批量上传/下载、可视化远程目录树浏览以及本地配置加密存储。
+
+## 界面预览
+
+![PathDrop FTP 界面预览](assets/preview.png)
 
 ## 核心功能
 
@@ -64,3 +71,7 @@ pyinstaller --noconfirm --onefile --windowed --name "PathDrop-FTP" main.py
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。
