@@ -58,7 +58,8 @@ jobs:
           } elseif ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.tag_name }}") {
             $tag = "${{ inputs.tag_name }}"
           } else {
-            $tag = "latest"
+            $ver = python -c "from app.version import __version__; print(__version__)"
+            $tag = "v$ver"
           }
           echo "tag_name=$tag" >> $env:GITHUB_OUTPUT
 

@@ -20,6 +20,7 @@ from app.ftp_client import (
     normalize_remote_dir,
 )
 from app.ui.remote_browser import RemoteBrowserDialog
+from app.version import __version__
 
 
 def get_asset_path(relative_path: str) -> Path:
@@ -51,7 +52,7 @@ class MainWindow(tk.Tk):
 
     def __init__(self, store: Optional[ConfigStore] = None) -> None:
         super().__init__()
-        self.title("PathDrop FTP")
+        self.title(f"PathDrop FTP v{__version__}")
         self.geometry("820x640")
         self.minsize(760, 580)
         apply_window_icon(self)
