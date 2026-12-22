@@ -611,34 +611,89 @@ class MainWindow(tk.Tk):
     def _show_history_dialog(self) -> None:
         win = tk.Toplevel(self)
         win.title("传输历史记录")
-        win.geometry("760x380")
+        win.geometry("820x420")
+        win.minsize(640, 320)
         win.transient(self)
 
         cols = ("time", "direction", "host", "local", "remote", "status")
-        tree = ttk.Treeview(win, columns=cols, show="headings")
+        tree_frame = ttk.Frame(win, padding=(10, 10, 10, 6))
+        tree_frame.pack(fill=tk.BOTH, expand=True)
+
+        tree = ttk.Treeview(tree_frame, columns=cols, show="headings", selectmode="extended")
         headers = {
             "time": ("时间", 135),
             "direction": ("方向", 55),
             "host": ("主机", 120),
-            "local": ("本地路径", 180),
-            "remote": ("远程路径", 180),
+            "local": ("本地路径", 190),
+            "remote": ("远程路径", 190),
             "status": ("状态", 70),
         }
         for col, (title, width) in headers.items():
             tree.heading(col, text=title)
             tree.column(col, width=width, anchor=tk.W)
 
-        for entry in reversed(self.config_data.history):
-            tree.insert(
-                "",
-                tk.END,
-                values=(
-                    entry.timestamp,
-                    entry.direction,
-                    entry.host,
-                    entry.local_path,
-                    entry.remote_path,
-                    entry.status,
-                ),
-            )
-        tree.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        y_scroll = ttk.Scrollbar(tree_frame, orient=tk.VERTICAL, command=tree.yview)
+        tree.configure(yscrollcommand=y_scroll.set)
+        tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        y_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        row_to_index: dict[str, int] = {}
+        count_var = tk.StringVar()
+
+        def refresh_rows() -> None:
+            tree.delete(*tree.get_children())
+            row_to_index.clear()
+            total = len(self.config_data.history)
+            for idx in range(total - 1, -1, -1):
+                entry = self.config_data.history[idx]
+                item_id = tree.insert(
+                    "",
+                    tk.END,
+                    values=(
+                        entry.timestamp,
+                        entry.direction,
+                        entry.host,
+                        entry.local_path,
+                        entry.remote_path,
+                        entry.status,
+                    ),
+                )
+                row_to_index[item_id] = idx
+            count_var.set(f"共 {total} 条记录（支持 Ctrl / Shift 多选）")
+
+        def delete_selected() -> None:
+            selected_ids = tree.selection()
+            if not selected_ids:
+                messagebox.showinfo("提示", "请先选择要清空的历史记录。", parent=win)
+                return
+            if not messagebox.askyesno(
+                "确认删除",
+                f"确定清空选中的 {len(selected_ids)} 条传输历史记录吗？",
+                parent=win,
+            ):
+                return
+            indices = {row_to_index[iid] for iid in selected_ids if iid in row_to_index}
+            self.config_data = self.store.delete_history_entries(self.config_data, indices)
+            refresh_rows()
+
+        def clear_all() -> None:
+            if not self.config_data.history:
+                messagebox.showinfo("提示", "当前暂无传输历史记录。", parent=win)
+                return
+            if not messagebox.askyesno(
+                "确认全部清空",
+                "确定清空全部传输历史记录吗？此操作不可恢复。",
+                parent=win,
+            ):
+                return
+            self.config_data = self.store.clear_history(self.config_data)
+            refresh_rows()
+
+        btn_bar = ttk.Frame(win, padding=(10, 4, 10, 10))
+        btn_bar.pack(fill=tk.X)
+        ttk.Label(btn_bar, textvariable=count_var).pack(side=tk.LEFT)
+        ttk.Button(btn_bar, text="关闭", command=win.destroy).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(btn_bar, text="全部清空", command=clear_all).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(btn_bar, text="清空选中", command=delete_selected).pack(side=tk.RIGHT)
+
+        refresh_rows()

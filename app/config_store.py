@@ -243,3 +243,23 @@ class ConfigStore:
         config.history = config.history[-self.MAX_HISTORY :]
         self.save(config)
         return config
+
+    def delete_history_entries(
+        self, config: AppConfig, indices_to_delete: set[int]
+    ) -> AppConfig:
+        """按索引集合删除选中的传输历史记录并保存。"""
+        if not indices_to_delete:
+            return config
+        config.history = [
+            entry
+            for idx, entry in enumerate(config.history)
+            if idx not in indices_to_delete
+        ]
+        self.save(config)
+        return config
+
+    def clear_history(self, config: AppConfig) -> AppConfig:
+        """清空全部传输历史记录并保存。"""
+        config.history = []
+        self.save(config)
+        return config

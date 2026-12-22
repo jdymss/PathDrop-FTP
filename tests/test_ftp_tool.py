@@ -156,6 +156,27 @@ class TestConfigStore(unittest.TestCase):
             reloaded = store.load()
             self.assertEqual(reloaded.profiles[0].password, "")
 
+    def test_delete_and_clear_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(base_dir=Path(tmp))
+            cfg = store.load()
+            for idx in range(3):
+                cfg = store.append_history(
+                    cfg,
+                    direction="上传",
+                    host="10.0.0.1",
+                    local_path=f"/tmp/f{idx}.txt",
+                    remote_path=f"/remote/f{idx}.txt",
+                    status="成功",
+                )
+            cfg = store.delete_history_entries(cfg, {0, 2})
+            reloaded = store.load()
+            self.assertEqual(len(reloaded.history), 1)
+            self.assertEqual(reloaded.history[0].local_path, "/tmp/f1.txt")
+
+            cfg = store.clear_history(reloaded)
+            self.assertEqual(len(store.load().history), 0)
+
 
 class TestFtpClient(unittest.TestCase):
     """测试 FTP 路径拼接、自动建目录与批量传输逻辑。"""
