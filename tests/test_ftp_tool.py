@@ -15,6 +15,7 @@ from app.ftp_client import (
     FtpTransferClient,
     build_remote_file_path,
     normalize_remote_dir,
+    parse_host_and_port,
 )
 
 
@@ -237,6 +238,52 @@ class TestFtpClient(unittest.TestCase):
             entries = client.list_remote_dir("/")
 
         self.assertEqual([e.name for e in entries], ["中文目录"])
+
+    def test_parse_host_and_port(self) -> None:
+        self.assertEqual(
+            parse_host_and_port("ftp://192.168.1.10/data", 21, False),
+            ("192.168.1.10", 21, False),
+        )
+        self.assertEqual(
+            parse_host_and_port("ftps://ftp.example.com:2121", 21, False),
+            ("ftp.example.com", 2121, True),
+        )
+        self.assertEqual(
+            parse_host_and_port("10.0.0.5:2121", 21, False),
+            ("10.0.0.5", 2121, False),
+        )
+
+    def test_list_remote_dir_fallback_to_list_and_empty_dir(self) -> None:
+        class ListOnlySession(FakeFtpSession):
+            def mlsd(self, path: str):
+                raise ftplib.error_perm("500 MLSD not understood")
+
+            def retrlines(self, cmd: str, callback):
+                if self.cwd_path == "/empty":
+                    raise ftplib.error_perm("550 No files found")
+                for line in [
+                    "drwxr-xr-x 2 root root 4096 Dec 22 14:00 报表目录",
+                    "-rw-r--r-- 1 root root 1024 Dec 22 14:00 readme.txt",
+                    "12-22-26  02:30PM       <DIR>          IIS子目录",
+                ]:
+                    callback(line)
+                return "226 Transfer complete"
+
+        fake = ListOnlySession()
+        fake.dirs.add("/empty")
+        client = FtpTransferClient(FtpConnectionParams(host="127.0.0.1"))
+
+        with patch.object(client, "_connect", return_value=fake):
+            entries = client.list_remote_dir("/")
+        self.assertEqual([(e.name, e.is_dir, e.size) for e in entries], [
+            ("IIS子目录", True, 0),
+            ("报表目录", True, 0),
+            ("readme.txt", False, 1024),
+        ])
+
+        with patch.object(client, "_connect", return_value=fake):
+            empty_entries = client.list_remote_dir("/empty")
+        self.assertEqual(empty_entries, [])
 
 
 if __name__ == "__main__":

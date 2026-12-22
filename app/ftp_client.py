@@ -12,10 +12,11 @@ from __future__ import annotations
 
 import ftplib
 import posixpath
+import re
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Optional, TypeVar
+from typing import Callable, List, Optional, Tuple, TypeVar
 
 T = TypeVar("T")
 
@@ -85,8 +86,10 @@ def _format_ftp_error(action: str, exc: Exception) -> str:
         hint = "账号或密码错误，或该账号无权登录 FTP 服务。"
     elif "550" in raw:
         hint = "目标路径不存在，或当前账号没有访问/写入该目录的权限。"
+    elif "getaddrinfo" in lowered or "name or service not known" in lowered:
+        hint = "无法解析主机地址，请检查主机名/IP 是否正确（无需手动加 http://）。"
     elif "timed out" in lowered or "timeout" in lowered:
-        hint = "连接超时，请检查主机地址、端口、防火墙或被动模式设置。"
+        hint = "连接或读取数据超时，请检查主机、端口、防火墙，或尝试切换“被动模式 (PASV)”。"
     elif "refused" in lowered:
         hint = "连接被拒绝，请确认 FTP 服务已启动且端口号正确。"
     elif "codec can't decode" in lowered or "unicode" in lowered:
@@ -94,6 +97,33 @@ def _format_ftp_error(action: str, exc: Exception) -> str:
     else:
         hint = "请检查网络连接、FTP 服务状态及目标路径权限。"
     return f"{action}失败：{hint}（原始错误: {raw}）"
+
+
+def parse_host_and_port(
+    raw_host: str, default_port: int, use_ftps: bool
+) -> Tuple[str, int, bool]:
+    """清洗用户输入的主机地址，兼容 ftp://、ftps:// 前缀与 host:port 格式。"""
+    text = (raw_host or "").strip()
+    detected_ftps = use_ftps
+    if text.lower().startswith("ftps://"):
+        detected_ftps = True
+        text = text[7:]
+    elif text.lower().startswith("ftp://"):
+        text = text[6:]
+
+    # 去除误带的尾部路径
+    text = text.split("/", 1)[0].strip()
+    port = int(default_port)
+
+    # 兼容 host:port（排除 IPv6 方括号之外的冒号）
+    if ":" in text and not text.startswith("["):
+        host_part, port_part = text.rsplit(":", 1)
+        if port_part.isdigit():
+            text = host_part.strip()
+            if port == 21:
+                port = int(port_part)
+
+    return text, port, detected_ftps
 
 
 class FtpTransferClient:
@@ -107,19 +137,21 @@ class FtpTransferClient:
 
     def _connect(self, encoding: Optional[str] = None) -> ftplib.FTP:
         """建立并完成登录的 FTP/FTPS 会话，支持编码探测与指定编码回退。"""
-        host = self.params.host.strip()
+        host, port, use_ftps = parse_host_and_port(
+            self.params.host, self.params.port, self.params.use_ftps
+        )
         if not host:
             raise FtpOperationError("主机地址不能为空。")
 
         ftp: ftplib.FTP = (
             ftplib.FTP_TLS(timeout=self.params.timeout)
-            if self.params.use_ftps
+            if use_ftps
             else ftplib.FTP(timeout=self.params.timeout)
         )
         ftp.encoding = encoding or "utf-8"
 
         try:
-            ftp.connect(host=host, port=int(self.params.port))
+            ftp.connect(host=host, port=port)
             user = self.params.username.strip() or "anonymous"
             ftp.login(user=user, passwd=self.params.password)
             if isinstance(ftp, ftplib.FTP_TLS):
@@ -132,6 +164,12 @@ class FtpTransferClient:
                     # 服务端不支持 UTF-8 时优先切换为中文常用编码 gb18030
                     ftp.encoding = "gb18030"
             return ftp
+        except (UnicodeDecodeError, UnicodeEncodeError):
+            try:
+                ftp.close()
+            except Exception:
+                pass
+            raise
         except Exception as exc:
             try:
                 ftp.close()
@@ -227,7 +265,7 @@ class FtpTransferClient:
             raise FtpOperationError(_format_ftp_error(f"读取远程目录 '{target}'", exc)) from exc
 
     def _list_dir_with_session(self, ftp: ftplib.FTP, target: str) -> List[RemoteEntry]:
-        """使用已有会话列出目录内容，支持 MLSD 与 NLST 回退。"""
+        """使用已有会话列出目录内容，按 MLSD -> LIST -> NLST 三级兼容。"""
         entries: List[RemoteEntry] = []
         try:
             for name, facts in ftp.mlsd(target):
@@ -246,8 +284,30 @@ class FtpTransferClient:
                         size=size,
                     )
                 )
-        except (ftplib.error_perm, AttributeError):
-            # 老旧服务端不支持 MLSD 时回退到 NLST + CWD 探测
+            entries.sort(key=lambda item: (not item.is_dir, item.name.lower()))
+            return entries
+        except (UnicodeDecodeError, UnicodeEncodeError):
+            raise
+        except (ftplib.error_perm, ftplib.error_reply, AttributeError, ValueError):
+            pass
+
+        # 二级回退：通用 LIST 命令（支持 Unix 与 Windows IIS 目录格式）
+        try:
+            ftp.cwd(target)
+            lines: List[str] = []
+            ftp.retrlines("LIST", lines.append)
+            parsed = self._parse_list_lines(target, lines)
+            if parsed is not None:
+                parsed.sort(key=lambda item: (not item.is_dir, item.name.lower()))
+                return parsed
+        except ftplib.error_perm as exc:
+            if self._is_empty_dir_perm_error(exc):
+                return []
+        except (ftplib.error_reply, AttributeError):
+            pass
+
+        # 三级回退：NLST + CWD 探测
+        try:
             ftp.cwd(target)
             names = ftp.nlst()
             for raw_name in names:
@@ -258,8 +318,68 @@ class FtpTransferClient:
                 is_dir = self._probe_is_dir(ftp, full_path)
                 entries.append(RemoteEntry(name=name, full_path=full_path, is_dir=is_dir))
             ftp.cwd(target)
+        except ftplib.error_perm as exc:
+            if self._is_empty_dir_perm_error(exc):
+                return []
+            raise
 
         entries.sort(key=lambda item: (not item.is_dir, item.name.lower()))
+        return entries
+
+    @staticmethod
+    def _is_empty_dir_perm_error(exc: Exception) -> bool:
+        """部分服务端在空目录执行 LIST/NLST 时返回 550/450，应视为正常空目录。"""
+        msg = str(exc).lower()
+        return any(key in msg for key in ("no files", "empty", "no such file", "450"))
+
+    @staticmethod
+    def _parse_list_lines(target: str, lines: List[str]) -> Optional[List[RemoteEntry]]:
+        """解析 Unix 或 Windows IIS 风格的 FTP LIST 输出行。"""
+        unix_re = re.compile(
+            r"^([dl\-])[rwxstST\-]{9}\s+\d+\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\S+\s+\S+\s+(.+)$"
+        )
+        win_re = re.compile(
+            r"^\d{2,4}[-/]\d{2}[-/]\d{2,4}\s+\d{2}:\d{2}(?:[AP]M)?\s+(<DIR>|\d+)\s+(.+)$",
+            re.IGNORECASE,
+        )
+        entries: List[RemoteEntry] = []
+        for raw_line in lines:
+            line = raw_line.strip("\r\n")
+            if not line or line.lower().startswith("total "):
+                continue
+            m_unix = unix_re.match(line)
+            if m_unix:
+                kind, size_str, name = m_unix.groups()
+                if kind == "l" and " -> " in name:
+                    name = name.split(" -> ", 1)[0]
+                if name in (".", ".."):
+                    continue
+                is_dir = kind == "d"
+                entries.append(
+                    RemoteEntry(
+                        name=name,
+                        full_path=posixpath.join(target, name),
+                        is_dir=is_dir,
+                        size=0 if is_dir else int(size_str),
+                    )
+                )
+                continue
+            m_win = win_re.match(line)
+            if m_win:
+                tag_or_size, name = m_win.groups()
+                if name in (".", ".."):
+                    continue
+                is_dir = tag_or_size.upper() == "<DIR>"
+                entries.append(
+                    RemoteEntry(
+                        name=name,
+                        full_path=posixpath.join(target, name),
+                        is_dir=is_dir,
+                        size=0 if is_dir else int(tag_or_size),
+                    )
+                )
+                continue
+            return None
         return entries
 
     @staticmethod
