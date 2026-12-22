@@ -126,9 +126,16 @@ class MainWindow(tk.Tk):
         )
 
         ttk.Label(conn_frame, text="密码：").grid(row=1, column=2, sticky=tk.W, pady=4)
-        ttk.Entry(conn_frame, textvariable=self.password_var, show="*").grid(
-            row=1, column=3, columnspan=2, sticky=tk.EW, padx=(4, 0), pady=4
+        pwd_box = ttk.Frame(conn_frame)
+        pwd_box.grid(row=1, column=3, columnspan=2, sticky=tk.EW, padx=(4, 0), pady=4)
+        pwd_box.columnconfigure(0, weight=1)
+        self.password_visible = False
+        self.password_entry = ttk.Entry(pwd_box, textvariable=self.password_var, show="*")
+        self.password_entry.grid(row=0, column=0, sticky=tk.EW)
+        self.toggle_pwd_btn = ttk.Button(
+            pwd_box, text="显示", width=6, command=self._toggle_password_visibility
         )
+        self.toggle_pwd_btn.grid(row=0, column=1, padx=(4, 0))
 
         opt_box = ttk.Frame(conn_frame)
         opt_box.grid(row=2, column=1, columnspan=4, sticky=tk.W, pady=(4, 0))
@@ -268,6 +275,11 @@ class MainWindow(tk.Tk):
         self.use_ftps_var.set(profile.use_ftps)
         self.passive_mode_var.set(profile.passive_mode)
         self.remember_pwd_var.set(profile.remember_password)
+
+    def _toggle_password_visibility(self) -> None:
+        self.password_visible = not self.password_visible
+        self.password_entry.configure(show="" if self.password_visible else "*")
+        self.toggle_pwd_btn.configure(text="隐藏" if self.password_visible else "显示")
 
     def _on_profile_selected(self, _event: tk.Event) -> None:
         selected_name = self.host_var.get().strip()
