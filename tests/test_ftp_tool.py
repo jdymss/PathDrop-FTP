@@ -285,6 +285,29 @@ class TestFtpClient(unittest.TestCase):
             empty_entries = client.list_remote_dir("/empty")
         self.assertEqual(empty_entries, [])
 
+    def test_list_remote_dir_fallback_to_pwd_when_root_denied(self) -> None:
+        class IsolatedUserSession(FakeFtpSession):
+            def __init__(self) -> None:
+                super().__init__()
+                self.dirs = {"/user_home", "/user_home/uploads"}
+                self.cwd_path = "/user_home"
+
+            def cwd(self, pathname: str) -> None:
+                if pathname == "/":
+                    raise ftplib.error_perm("550 Access is denied")
+                super().cwd(pathname)
+
+            def mlsd(self, path: str):
+                if path == "/":
+                    raise ftplib.error_perm("550 Access is denied")
+                yield from super().mlsd(path)
+
+        fake = IsolatedUserSession()
+        client = FtpTransferClient(FtpConnectionParams(host="127.0.0.1"))
+        with patch.object(client, "_connect", return_value=fake):
+            entries = client.list_remote_dir("/")
+        self.assertEqual([e.name for e in entries], ["uploads"])
+
 
 if __name__ == "__main__":
     unittest.main()

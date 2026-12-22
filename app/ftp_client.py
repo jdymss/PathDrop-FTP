@@ -13,6 +13,7 @@ from __future__ import annotations
 import ftplib
 import posixpath
 import re
+import socket
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -126,6 +127,21 @@ def parse_host_and_port(
     return text, port, detected_ftps
 
 
+class _ReusableFTP_TLS(ftplib.FTP_TLS):
+    """支持 TLS Session 复用的 FTP_TLS，兼容 FileZilla Server / vsftpd 等服务端。"""
+
+    def ntransfercmd(self, cmd, rest=None):
+        conn, size = ftplib.FTP.ntransfercmd(self, cmd, rest)
+        if self._prot_p:
+            session = getattr(self.sock, "session", None)
+            conn = self.context.wrap_socket(
+                conn,
+                server_hostname=self.host,
+                session=session,
+            )
+        return conn, size
+
+
 class FtpTransferClient:
     """面向桌面端的 FTP/FTPS 传输客户端。"""
 
@@ -144,7 +160,7 @@ class FtpTransferClient:
             raise FtpOperationError("主机地址不能为空。")
 
         ftp: ftplib.FTP = (
-            ftplib.FTP_TLS(timeout=self.params.timeout)
+            _ReusableFTP_TLS(timeout=self.params.timeout)
             if use_ftps
             else ftplib.FTP(timeout=self.params.timeout)
         )
@@ -252,13 +268,28 @@ class FtpTransferClient:
         )
 
     def list_remote_dir(self, remote_dir: str = "/") -> List[RemoteEntry]:
-        """列出指定远程目录下的子目录与文件（自动兼容 UTF-8 与 GBK/GB18030）。"""
+        """列出指定远程目录下的子目录与文件（自动兼容编码、PWD 回退与 PASV/PORT 回退）。"""
         target = normalize_remote_dir(remote_dir)
+
+        def _read_dir(ftp: ftplib.FTP) -> List[RemoteEntry]:
+            try:
+                return self._list_dir_with_session(ftp, target)
+            except (UnicodeDecodeError, UnicodeEncodeError):
+                raise
+            except ftplib.error_perm:
+                # 账号对 '/' 无权限时，自动回退读取登录后的当前工作目录（类似 FileZilla 默认行为）
+                if target == "/":
+                    pwd_dir = normalize_remote_dir(ftp.pwd())
+                    if pwd_dir != "/":
+                        return self._list_dir_with_session(ftp, pwd_dir)
+                raise
+            except (TimeoutError, socket.timeout, OSError):
+                # 数据通道超时或被防火墙拦截时，切换一次主动/被动模式重试
+                ftp.set_pasv(not self.params.passive_mode)
+                return self._list_dir_with_session(ftp, target)
+
         try:
-            return self._run_with_encoding_fallback(
-                f"读取远程目录 '{target}'",
-                lambda ftp: self._list_dir_with_session(ftp, target),
-            )
+            return self._run_with_encoding_fallback(f"读取远程目录 '{target}'", _read_dir)
         except FtpOperationError:
             raise
         except Exception as exc:
@@ -288,7 +319,11 @@ class FtpTransferClient:
             return entries
         except (UnicodeDecodeError, UnicodeEncodeError):
             raise
-        except (ftplib.error_perm, ftplib.error_reply, AttributeError, ValueError):
+        except ftplib.error_perm as exc:
+            # 550 权限/目录不存在直接向上抛出；500/502/504 等不支持 MLSD 再回退 LIST/NLST
+            if str(exc).strip().startswith("550"):
+                raise
+        except (ftplib.error_reply, AttributeError, ValueError):
             pass
 
         # 二级回退：通用 LIST 命令（支持 Unix 与 Windows IIS 目录格式）
@@ -336,7 +371,7 @@ class FtpTransferClient:
     def _parse_list_lines(target: str, lines: List[str]) -> Optional[List[RemoteEntry]]:
         """解析 Unix 或 Windows IIS 风格的 FTP LIST 输出行。"""
         unix_re = re.compile(
-            r"^([dl\-])[rwxstST\-]{9}\s+\d+\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\S+\s+\S+\s+(.+)$"
+            r"^([dl\-])[rwxstST\-]{9}[.+@]?\s+\d+\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\S+\s+\S+\s+(.+)$"
         )
         win_re = re.compile(
             r"^\d{2,4}[-/]\d{2}[-/]\d{2,4}\s+\d{2}:\d{2}(?:[AP]M)?\s+(<DIR>|\d+)\s+(.+)$",
