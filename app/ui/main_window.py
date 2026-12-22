@@ -83,6 +83,7 @@ class MainWindow(tk.Tk):
         self.remember_pwd_var = tk.BooleanVar(value=True)
         self.use_ftps_var = tk.BooleanVar(value=False)
         self.passive_mode_var = tk.BooleanVar(value=True)
+        self.debug_var = tk.BooleanVar(value=True)
 
         self.direction_var = tk.StringVar(value="upload")
         self.target_type_var = tk.StringVar(value="file")
@@ -138,6 +139,9 @@ class MainWindow(tk.Tk):
             side=tk.LEFT, padx=(0, 14)
         )
         ttk.Checkbutton(opt_box, text="被动模式 (PASV)", variable=self.passive_mode_var).pack(
+            side=tk.LEFT, padx=(0, 14)
+        )
+        ttk.Checkbutton(opt_box, text="调试日志 (Debug)", variable=self.debug_var).pack(
             side=tk.LEFT
         )
 
@@ -238,6 +242,10 @@ class MainWindow(tk.Tk):
         # 4. 实时日志区
         log_frame = ttk.LabelFrame(root_frame, text="运行日志", padding=6)
         log_frame.pack(fill=tk.BOTH, expand=True)
+        log_toolbar = ttk.Frame(log_frame)
+        log_toolbar.pack(fill=tk.X, pady=(0, 4))
+        ttk.Button(log_toolbar, text="复制日志", command=self._copy_logs).pack(side=tk.RIGHT, padx=(4, 0))
+        ttk.Button(log_toolbar, text="清空日志", command=self._clear_logs).pack(side=tk.RIGHT)
         self.log_text = ScrolledText(log_frame, height=10, state=tk.DISABLED, wrap=tk.WORD)
         self.log_text.pack(fill=tk.BOTH, expand=True)
 
@@ -282,6 +290,8 @@ class MainWindow(tk.Tk):
             password=self.password_var.get(),
             use_ftps=self.use_ftps_var.get(),
             passive_mode=self.passive_mode_var.get(),
+            debug=self.debug_var.get(),
+            debug_cb=lambda msg: self.after(0, lambda m=msg: self._append_log(m)),
         )
 
     def _save_current_profile(self) -> None:
@@ -571,6 +581,19 @@ class MainWindow(tk.Tk):
         self.log_text.configure(state=tk.NORMAL)
         self.log_text.insert(tk.END, f"[{timestamp}] {text}\n")
         self.log_text.see(tk.END)
+        self.log_text.configure(state=tk.DISABLED)
+
+    def _copy_logs(self) -> None:
+        content = self.log_text.get("1.0", tk.END).strip()
+        if not content:
+            return
+        self.clipboard_clear()
+        self.clipboard_append(content)
+        self.status_var.set("日志已复制到剪贴板")
+
+    def _clear_logs(self) -> None:
+        self.log_text.configure(state=tk.NORMAL)
+        self.log_text.delete("1.0", tk.END)
         self.log_text.configure(state=tk.DISABLED)
 
     def _show_history_dialog(self) -> None:

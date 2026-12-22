@@ -55,6 +55,8 @@ class FtpConnectionParams:
     use_ftps: bool = False
     passive_mode: bool = True
     timeout: int = 20
+    debug: bool = False
+    debug_cb: Optional[LogCallback] = None
 
 
 def normalize_remote_dir(remote_dir: str) -> str:
@@ -151,6 +153,32 @@ class FtpTransferClient:
     def __init__(self, params: FtpConnectionParams) -> None:
         self.params = params
 
+    def _emit_debug(self, message: str) -> None:
+        """在开启调试模式时推送脱敏后的协议调试日志。"""
+        if self.params.debug and self.params.debug_cb:
+            self.params.debug_cb(f"[DEBUG] {message}")
+
+    def _attach_debug_hooks(self, ftp: ftplib.FTP) -> None:
+        """拦截 FTP 控制连接命令与响应并脱敏输出，不依赖控制台 stdout。"""
+        if not self.params.debug or not self.params.debug_cb:
+            return
+
+        orig_putcmd = ftp.putcmd
+        orig_getresp = ftp.getresp
+
+        def logged_putcmd(line: str) -> None:
+            masked = "PASS ******" if line.upper().startswith("PASS ") else line
+            self._emit_debug(f">>> {masked}")
+            return orig_putcmd(line)
+
+        def logged_getresp() -> str:
+            resp = orig_getresp()
+            self._emit_debug(f"<<< {resp}")
+            return resp
+
+        ftp.putcmd = logged_putcmd  # type: ignore[method-assign]
+        ftp.getresp = logged_getresp  # type: ignore[method-assign]
+
     def _connect(self, encoding: Optional[str] = None) -> ftplib.FTP:
         """建立并完成登录的 FTP/FTPS 会话，支持编码探测与指定编码回退。"""
         host, port, use_ftps = parse_host_and_port(
@@ -165,9 +193,14 @@ class FtpTransferClient:
             else ftplib.FTP(timeout=self.params.timeout)
         )
         ftp.encoding = encoding or "utf-8"
+        self._attach_debug_hooks(ftp)
+        self._emit_debug(
+            f"准备连接 host={host}, port={port}, ftps={use_ftps}, pasv={self.params.passive_mode}, encoding={ftp.encoding}"
+        )
 
         try:
-            ftp.connect(host=host, port=port)
+            welcome = ftp.connect(host=host, port=port)
+            self._emit_debug(f"TCP 连接成功，欢迎信息：{welcome}")
             user = self.params.username.strip() or "anonymous"
             ftp.login(user=user, passwd=self.params.password)
             if isinstance(ftp, ftplib.FTP_TLS):
@@ -179,14 +212,17 @@ class FtpTransferClient:
                 except ftplib.all_errors:
                     # 服务端不支持 UTF-8 时优先切换为中文常用编码 gb18030
                     ftp.encoding = "gb18030"
+                    self._emit_debug("服务端不支持 OPTS UTF8 ON，已切换编码为 gb18030")
             return ftp
-        except (UnicodeDecodeError, UnicodeEncodeError):
+        except (UnicodeDecodeError, UnicodeEncodeError) as exc:
+            self._emit_debug(f"连接/登录阶段遇到编码异常：{exc}")
             try:
                 ftp.close()
             except Exception:
                 pass
             raise
         except Exception as exc:
+            self._emit_debug(f"连接/登录异常：{exc.__class__.__name__}: {exc}")
             try:
                 ftp.close()
             except Exception:

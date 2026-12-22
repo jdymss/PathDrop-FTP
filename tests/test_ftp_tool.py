@@ -308,6 +308,29 @@ class TestFtpClient(unittest.TestCase):
             entries = client.list_remote_dir("/")
         self.assertEqual([e.name for e in entries], ["uploads"])
 
+    def test_debug_hooks_mask_password(self) -> None:
+        fake = FakeFtpSession()
+        fake.putcmd = lambda line: None
+        fake.getresp = lambda: "230 OK"
+        logs: list[str] = []
+        client = FtpTransferClient(
+            FtpConnectionParams(
+                host="127.0.0.1",
+                debug=True,
+                debug_cb=logs.append,
+            )
+        )
+        client._attach_debug_hooks(fake)  # type: ignore[arg-type]
+        fake.putcmd("USER alice")
+        fake.putcmd("PASS SuperSecret123")
+        fake.getresp()
+
+        joined = "\n".join(logs)
+        self.assertIn("USER alice", joined)
+        self.assertIn("PASS ******", joined)
+        self.assertNotIn("SuperSecret123", joined)
+        self.assertIn("230 OK", joined)
+
 
 if __name__ == "__main__":
     unittest.main()
