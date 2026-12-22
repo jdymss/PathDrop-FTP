@@ -44,7 +44,7 @@ jobs:
           pyinstaller --noconfirm --onefile --windowed --icon "assets/icon.ico" --add-data "assets;assets" --name "PathDrop-FTP" main.py
 
       - name: 上传构建产物 (Actions Artifact)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: PathDrop-FTP-Windows
           path: dist/PathDrop-FTP.exe
