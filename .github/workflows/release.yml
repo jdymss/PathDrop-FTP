@@ -64,18 +64,25 @@ jobs:
           echo "tag_name=$tag" >> $env:GITHUB_OUTPUT
 
       - name: 自动同步发布到 GitHub Releases
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.release_meta.outputs.tag_name }}
-          name: "PathDrop FTP ${{ steps.release_meta.outputs.tag_name }}"
-          body: |
-            ## PathDrop FTP 自动化构建发布
-
-            ### 核心特性
-            - 支持指定远程上传目录，目录不存在时自动逐级创建
-            - 支持单文件与整个文件夹递归批量上传/下载（保留目录结构）
-            - 支持可视化浏览远程 FTP 目录树与在线新建远程目录
-            - 本地主机配置密码采用 PBKDF2 + Fernet 加密存储
-          files: |
-            dist/PathDrop-FTP.exe
-          generate_release_notes: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.release_meta.outputs.tag_name }}
+        run: |
+          $title = "PathDrop FTP $env:RELEASE_TAG"
+          $notes = @(
+            "## PathDrop FTP 自动化构建发布",
+            "",
+            "### 核心特性",
+            "- 支持指定远程上传目录，目录不存在时自动逐级创建",
+            "- 支持单文件与整个文件夹递归批量上传/下载（保留目录结构）",
+            "- 支持可视化浏览远程 FTP 目录树与在线新建远程目录",
+            "- 本地主机配置密码采用 PBKDF2 + Fernet 加密存储"
+          ) -join "`n"
+          gh release view $env:RELEASE_TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:RELEASE_TAG "dist/PathDrop-FTP.exe" --clobber
+            gh release edit $env:RELEASE_TAG --title $title --notes $notes
+          } else {
+            gh release create $env:RELEASE_TAG "dist/PathDrop-FTP.exe" --title $title --notes $notes --generate-notes
+          }
