@@ -83,7 +83,7 @@ class MainWindow(tk.Tk):
         self.remember_pwd_var = tk.BooleanVar(value=True)
         self.use_ftps_var = tk.BooleanVar(value=False)
         self.passive_mode_var = tk.BooleanVar(value=True)
-        self.debug_var = tk.BooleanVar(value=True)
+        self.debug_var = tk.BooleanVar(value=False)
 
         self.direction_var = tk.StringVar(value="upload")
         self.target_type_var = tk.StringVar(value="file")
